@@ -1,7 +1,6 @@
 mod rules;
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -12,9 +11,6 @@ use rules::{split_command, substitute_vars, Rule};
 extern "C" {
     fn mkdir(path: *const u8, mode: u32) -> i32;
     fn mkfifo(path: *const u8, mode: u32) -> i32;
-    fn fork() -> i32;
-    fn execv(path: *const u8, argv: *const *const u8) -> i32;
-    fn exit(status: i32) -> !;
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +28,11 @@ fn matches_devpath_prefix(devpath: &str, prefix: &str) -> bool {
     }
     let slash_prefix = format!("{}/", clean_prefix);
     devpath.starts_with(&slash_prefix)
+}
+
+fn devpath_to_service_name(devpath: &str) -> String {
+    let clean = devpath.trim_matches('/');
+    format!("dev-{}", clean.replace('/', "-"))
 }
 
 fn dump_state(registry: &BTreeMap<String, DeviceRecord>) {
@@ -137,90 +138,45 @@ fn handle_event(
                         break;
                     }
 
-                    println!("Rule matched: running '{}'", cmd);
                     let args = split_command(cmd);
                     if args.is_empty() {
                         break;
                     }
 
-                    let exec_path = &args[0];
-                    let c_path = match CString::new(exec_path.as_str()) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            eprintln!("Failed to create CString for exec path: {}", e);
-                            break;
-                        }
+                    let svc_name = devpath_to_service_name(devpath);
+                    println!("Rule matched: starting service '{}' ({})", svc_name, cmd);
+
+                    let mut payload = Vec::new();
+                    payload.extend_from_slice(b"START\0");
+                    payload.extend_from_slice(svc_name.as_bytes());
+                    payload.push(0);
+                    payload.extend_from_slice(b"RESTART=3\0");
+                    payload.extend_from_slice(b"COMMAND\0");
+                    for arg in &args {
+                        payload.extend_from_slice(arg.as_bytes());
+                        payload.push(0);
+                    }
+                    payload.push(0);
+
+                    if let Ok(mut f) = OpenOptions::new().write(true).open("/service/control") {
+                        let _ = f.write_all(&payload);
+                        let _ = f.flush();
+                    } else {
+                        eprintln!("Failed to open /service/control for {}", svc_name);
+                    }
+
+                    let subsystem = event.get("SUBSYSTEM").cloned().unwrap_or_default();
+                    let record = DeviceRecord {
+                        devpath: devpath.to_string(),
+                        pid: 0,
+                        subsystem,
+                        env: event.clone(),
                     };
 
-                    let mut c_args = Vec::new();
-                    let mut valid = true;
-                    for a in &args {
-                        match CString::new(a.as_str()) {
-                            Ok(s) => c_args.push(s),
-                            Err(e) => {
-                                eprintln!("Failed to create CString for arg: {}", e);
-                                valid = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !valid {
-                        break;
-                    }
-
-                    let mut c_argv: Vec<*const u8> =
-                        c_args.iter().map(|s| s.as_ptr() as *const u8).collect();
-                    c_argv.push(std::ptr::null());
-
-                    let pid = unsafe { fork() };
-                    if pid == 0 {
-                        // Child process: execute driver binary
-                        unsafe {
-                            execv(c_path.as_ptr() as *const u8, c_argv.as_ptr());
-                            exit(1);
-                        }
-                    } else if pid > 0 {
-                        println!("Spawned driver PID {} for {}", pid, devpath);
-                        let subsystem = event.get("SUBSYSTEM").cloned().unwrap_or_default();
-                        let record = DeviceRecord {
-                            devpath: devpath.to_string(),
-                            pid,
-                            subsystem,
-                            env: event.clone(),
-                        };
-
-                        {
-                            let mut map = registry.lock().unwrap();
-                            map.insert(devpath.to_string(), record);
-                            dump_state(&map);
-                        }
-
-                        // Spawn process reaper thread
-                        let registry_clone = Arc::clone(registry);
-                        let devpath_clone = devpath.to_string();
-                        thread::spawn(move || {
-                            let status_file = format!("/proc/{}/status", pid);
-                            if let Ok(mut f) = File::open(&status_file) {
-                                let mut exit_buf = [0u8; 4];
-                                if f.read_exact(&mut exit_buf).is_ok() {
-                                    let code = i32::from_le_bytes(exit_buf);
-                                    println!(
-                                        "Driver PID {} ({}) exited with code {}",
-                                        pid, devpath_clone, code
-                                    );
-                                }
-                            }
-
-                            let mut map = registry_clone.lock().unwrap();
-                            if let Some(r) = map.get(&devpath_clone) {
-                                if r.pid == pid {
-                                    map.remove(&devpath_clone);
-                                    dump_state(&map);
-                                }
-                            }
-                        });
-                    } else {
-                        eprintln!("fork() failed for {}", devpath);
+                    {
+                        let mut map = registry.lock().unwrap();
+                        map.insert(devpath.to_string(), record);
+                        dump_state(&map);
                     }
 
                     break;
@@ -241,13 +197,18 @@ fn handle_event(
 
         let mut map = registry.lock().unwrap();
         let mut changed = false;
-        for (path, pid) in to_remove {
-            println!("Tearing down device {} (PID {})", path, pid);
-            // Notify process to terminate
-            let status_file = format!("/proc/{}/status", pid);
-            if let Ok(mut f) = OpenOptions::new().write(true).open(&status_file) {
-                let code: i32 = -1;
-                let _ = f.write_all(&code.to_le_bytes());
+        for (path, _pid) in to_remove {
+            let svc_name = devpath_to_service_name(&path);
+            println!("Tearing down service {} for device {}", svc_name, path);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(b"STOP\0");
+            payload.extend_from_slice(svc_name.as_bytes());
+            payload.push(0);
+            payload.push(0);
+
+            if let Ok(mut f) = OpenOptions::new().write(true).open("/service/control") {
+                let _ = f.write_all(&payload);
+                let _ = f.flush();
             }
 
             map.remove(&path);

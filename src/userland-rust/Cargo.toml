@@ -13,6 +13,8 @@ members = [
     "binaries/xhci",
     "binaries/devd",
     "binaries/hid",
+    "binaries/serviced",
+    "binaries/logd",
 ]
 resolver = "2"
 

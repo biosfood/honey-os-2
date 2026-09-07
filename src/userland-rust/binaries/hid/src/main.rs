@@ -215,6 +215,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use honeyos_hid::MOUSE_REPORT_DESCRIPTOR;
     use super::*;
 
     #[test]

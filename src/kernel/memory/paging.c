@@ -342,16 +342,18 @@ void unmapPage(void *pageAddress) {
 void freePageFrom(PagingInfo *info, void *address) {
     uint32_t pageId = PAGE_ID(address), coarse, fine, fineBit;
     do {
+        void *physical = getPhysicalAddress(info->pageDirectory, ADDRESS(pageId));
+        if (physical) {
+            uint32_t physicalId = PAGE_ID(physical);
+            uint32_t pCoarse = physicalId / 32;
+            uint32_t pFine = physicalId % 32;
+            uint32_t pFineBit = 1 << pFine;
+            markPageFree(kernelPhysicalPages, pCoarse, pFine, pFineBit);
+        }
         coarse = pageId / 32;
         fine = pageId % 32;
         fineBit = 1 << fine;
         markPageFree(info, coarse, fine, fineBit);
-        PageTableEntry *pageTable = mapTemporaryA(
-            ADDRESS(info->pageDirectory[PAGE_ID(pageId)].pageTableID));
-        uint32_t physicalPageId = pageTable[PAGE_OFFSET(pageId)].targetAddress;
-        uint32_t physicalFine = physicalPageId % 32;
-        markPageFree(kernelPhysicalPages, physicalPageId / 32, physicalFine,
-                     1 << physicalFine);
         unmapSinglePageFrom(info, ADDRESS(pageId));
         pageId++;
     } while (info->isPageConnectedToNext[coarse] & fineBit);

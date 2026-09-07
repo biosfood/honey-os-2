@@ -199,7 +199,7 @@ void kernelfs_write(struct KernelFsFile *file, void *data, uint32_t size,
         return;
     }
     file->write(file, data, size, offset);
-    *bytes_written = 0;
+    *bytes_written = size;
     listAdd(&threads_to_process, thread);
 }
 

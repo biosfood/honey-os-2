@@ -201,6 +201,19 @@ void onException(void *cr2, void *cr3, uint32_t edi, uint32_t esi, uint32_t ebp,
             com1_write_str((char *)current_thread->process->process_files[PROC_FILE_EXECUTABLE].data);
         }
         com1_write_str("'\r\n");
+        com1_write_str("Stack dump:\r\n");
+        for (int i = 0; i < 16; i++) {
+            uint32_t uaddr = esp + i * 4;
+            void *phys = getPhysicalAddress(current_thread->process->memory_information.pageDirectory, PTR(uaddr));
+            if (phys) {
+                uint32_t val = *(uint32_t *)mapTemporaryB(phys);
+                com1_write_str("  [ESP+");
+                com1_write_hex(i * 4);
+                com1_write_str("] = 0x");
+                com1_write_hex(val);
+                com1_write_str("\r\n");
+            }
+        }
         process_exit(current_thread->process, 128 + intNo);
     } else {
         com1_write_str("NONE\r\n");

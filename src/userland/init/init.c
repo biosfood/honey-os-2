@@ -1,5 +1,4 @@
 #include <fcntl.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,200 +7,158 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-struct Service {
-    const char *name;
-    const char *path;
-    int stdout_pipe_read;
-    int ready_pipe_read;
-    int ready_pipe_write;
-    pthread_t thread;
-    pid_t pid;
-};
-
-static volatile int console_ready = 0;
-
-void *supervisor_worker(void *arg) {
-    struct Service *svc = (struct Service *)arg;
-    char buf[256];
-    char line[256];
+static void wait_for_ready(int events_fd, const char *service_name) {
+    char target[64];
+    snprintf(target, sizeof(target), "READY %s", service_name);
+    char line[128];
     int line_len = 0;
-    int notified = 0;
+    char c;
 
-    while (1) {
-        int n = read(svc->stdout_pipe_read, buf, sizeof(buf));
-        if (n <= 0) {
-            if (!notified) {
-                notified = 1;
-                char b = 0;
-                write(svc->ready_pipe_write, &b, 1);
+    while (read(events_fd, &c, 1) == 1) {
+        if (c == '\n') {
+            line[line_len] = '\0';
+            if (strstr(line, target) != NULL) {
+                return;
             }
-            break;
-        }
-        for (int i = 0; i < n; i++) {
-            if (buf[i] == '\n') {
-                line[line_len] = '\0';
-                if (console_ready) {
-                    char log_buf[300];
-                    int len = snprintf(log_buf, sizeof(log_buf), "[%-8s]: %s\r\n", svc->name, line);
-                    write(STDOUT_FILENO, log_buf, len);
-                }
-                if (!notified && strcmp(line, "ready") == 0) {
-                    notified = 1;
-                    char b = 1;
-                    write(svc->ready_pipe_write, &b, 1);
-                }
-                line_len = 0;
-            } else if (buf[i] != '\r' && line_len < (int)sizeof(line) - 1) {
-                line[line_len++] = buf[i];
-            }
+            line_len = 0;
+        } else if (c != '\r' && line_len < (int)sizeof(line) - 1) {
+            line[line_len++] = c;
         }
     }
-    if (line_len > 0) {
-        line[line_len] = '\0';
-        if (console_ready) {
-            char log_buf[300];
-            int len = snprintf(log_buf, sizeof(log_buf), "[%-8s]: %s\r\n", svc->name, line);
-            write(STDOUT_FILENO, log_buf, len);
-        }
-    }
-    close(svc->stdout_pipe_read);
-    close(svc->ready_pipe_write);
-    int dummy_pipe[2];
-    if (pipe(dummy_pipe) == 0) {
-        char dummy;
-        while (1) {
-            read(dummy_pipe[0], &dummy, 1);
-        }
-    }
-    return NULL;
 }
 
-void start_supervised_service(struct Service *svc) {
-    int stdout_pipe[2];
-    int ready_pipe[2];
-
-    if (pipe(stdout_pipe) < 0 || pipe(ready_pipe) < 0) {
+static void bootstrap_services(int control_fd, int events_fd) {
+    FILE *f = fopen("/etc/services.conf", "r");
+    if (!f) {
         return;
     }
 
-    svc->stdout_pipe_read = stdout_pipe[0];
-    svc->ready_pipe_read = ready_pipe[0];
-    svc->ready_pipe_write = ready_pipe[1];
+    char line[256];
+    char block[2048];
+    block[0] = '\0';
 
-    pid_t pid = fork();
-    if (!pid) {
-        // In child: redirect stdout and stderr to stdout_pipe[1]
-        dup2(stdout_pipe[1], STDOUT_FILENO);
-        dup2(stdout_pipe[1], STDERR_FILENO);
+    char current_service[64];
+    current_service[0] = '\0';
+    int wait_ready = 0;
+    int in_block = 0;
 
-        close(stdout_pipe[0]);
-        close(stdout_pipe[1]);
-        close(ready_pipe[0]);
-        close(ready_pipe[1]);
+    while (fgets(line, sizeof(line), f)) {
+        // Strip trailing whitespace/newlines
+        char trimmed[256];
+        strncpy(trimmed, line, sizeof(trimmed));
+        trimmed[sizeof(trimmed) - 1] = '\0';
+        int len = strlen(trimmed);
+        while (len > 0 && (trimmed[len - 1] == '\r' || trimmed[len - 1] == '\n' || trimmed[len - 1] == ' ')) {
+            trimmed[--len] = '\0';
+        }
 
-        char *args[] = { NULL };
-        execv(svc->path, args);
-        exit(1);
+        if (len == 0) {
+            // End of current service block
+            if (in_block) {
+                strcat(block, "\n\n");
+                write(control_fd, block, strlen(block));
+
+                if (wait_ready && current_service[0] != '\0') {
+                    wait_for_ready(events_fd, current_service);
+                }
+
+                block[0] = '\0';
+                current_service[0] = '\0';
+                wait_ready = 0;
+                in_block = 0;
+            }
+            continue;
+        }
+
+        if (strcmp(trimmed, "START") == 0) {
+            if (in_block) {
+                strcat(block, "\n\n");
+                write(control_fd, block, strlen(block));
+                if (wait_ready && current_service[0] != '\0') {
+                    wait_for_ready(events_fd, current_service);
+                }
+                block[0] = '\0';
+                current_service[0] = '\0';
+                wait_ready = 0;
+            }
+            in_block = 1;
+            strcpy(block, "START\n");
+            continue;
+        }
+
+        if (in_block) {
+            if (current_service[0] == '\0') {
+                strncpy(current_service, trimmed, sizeof(current_service) - 1);
+            }
+            if (strcmp(trimmed, "WAIT_READY=1") == 0 || strcmp(trimmed, "WAIT_READY=true") == 0) {
+                wait_ready = 1;
+            }
+            strcat(block, trimmed);
+            strcat(block, "\n");
+        }
     }
 
-    // In parent:
-    close(stdout_pipe[1]); // parent doesn't write to child stdout
-    svc->pid = pid;
+    if (in_block) {
+        strcat(block, "\n\n");
+        write(control_fd, block, strlen(block));
+        if (wait_ready && current_service[0] != '\0') {
+            wait_for_ready(events_fd, current_service);
+        }
+    }
 
-    // Start supervisor thread
-    pthread_create(&svc->thread, NULL, supervisor_worker, svc);
-
-    // Wait until supervisor thread signals readiness
-    char sig;
-    read(svc->ready_pipe_read, &sig, 1);
-    close(svc->ready_pipe_read);
+    fclose(f);
 }
 
 int main() {
-    mkdir("/dev", 0);
+    // 1. Ensure basic device tree exists
+    mkdir("/dev", 0755);
+    symlink("/kernel/null", "/dev/null");
 
-    mkdir("/dev/serial", 0);
-    mkfifo("/dev/serial/out", 0);
-    mkfifo("/dev/serial/in", 0);
+    mkdir("/dev/serial", 0755);
+    mkfifo("/dev/serial/out", 0666);
+    mkfifo("/dev/serial/in", 0666);
 
-    mkdir("/dev/tty1", 0);
-    mkfifo("/dev/tty1/out", 0);
-    mkfifo("/dev/tty1/in", 0);
+    mkdir("/dev/tty1", 0755);
+    mkfifo("/dev/tty1/out", 0666);
+    mkfifo("/dev/tty1/in", 0666);
 
-    // reassign STDOUT to tty1/out
+    // 5. Connect init's stdin/stdout/stderr to console (/dev/tty1)
     close(STDOUT_FILENO);
     open("/dev/tty1/out", O_WRONLY);
 
-    // reassign STDIN to tty1/in
     close(STDIN_FILENO);
     open("/dev/tty1/in", O_RDONLY);
 
-    // reassign STDERR to tty1/out
     close(STDERR_FILENO);
     open("/dev/tty1/out", O_WRONLY);
 
-    // Start serial stack first so console output works
-    struct Service pty_svc = { .name = "pty", .path = "/bin/pty" };
-    start_supervised_service(&pty_svc);
+    mkdir("/service", 0755);
+    mkfifo("/service/control", 0666);
+    mkfifo("/service/events", 0666);
 
-    struct Service serial_svc = { .name = "serial", .path = "/bin/serial" };
-    start_supervised_service(&serial_svc);
+    // 2. Spawn universal service manager (PID 2)
+    pid_t pid = fork();
+    if (!pid) {
+        char *args[] = { "/bin/serviced", NULL };
+        execv(args[0], args);
+        exit(1);
+    }
 
-    // Console output path (tty1/out -> pty -> serial/out -> serial -> COM1) is active
-    console_ready = 1;
+    // 3. Connect to /service/control and /service/events
+    int control_fd = open("/service/control", O_WRONLY);
+    int events_fd = open("/service/events", O_RDONLY);
 
-    struct Service pic_svc = { .name = "pic", .path = "/bin/pic" };
-    start_supervised_service(&pic_svc);
+    // 4. Pump initial bootstrap services from /etc/services.conf
+    bootstrap_services(control_fd, events_fd);
 
-    struct Service pit_svc = { .name = "pit", .path = "/bin/pit" };
-    start_supervised_service(&pit_svc);
+    close(control_fd);
+    close(events_fd);
 
-    struct Service devd_svc = { .name = "devd", .path = "/bin/devd" };
-    start_supervised_service(&devd_svc);
-
-    struct Service pci_svc = { .name = "pci", .path = "/bin/pci" };
-    start_supervised_service(&pci_svc);
-
-    char *args[] = { NULL };
+    // 7. Zombie reaper & watchdog loop
     int status;
-    pid_t pid;
-
-    /*
-    pid = fork();
-    if (!pid) {
-        execv("/bin/test-mmio", args);
-        exit(1);
-    } else {
-        waitpid(pid, &status, WUNTRACED);
-        printf("test-mmio finished: %i\r\n", status);
-        fflush(stdout);
-    }
-
-    pid = fork();
-    if (!pid) {
-        execv("/bin/test-dma", args);
-        exit(1);
-    } else {
-        waitpid(pid, &status, WUNTRACED);
-        printf("test-dma finished: %i\r\n", status);
-        fflush(stdout);
-    }
-    */
-
-    pid = fork();
-    if (!pid) {
-        execv("/bin/sh", args);
-        exit(1);
-    } else {
-        waitpid(pid, &status, WUNTRACED);
-        printf("sh finished: %i\r\n", status);
-        fflush(stdout);
-    }
-
-    uint8_t buf[256];
     while (1) {
-        int len = read(STDIN_FILENO, buf, 256);
-        buf[len] = 0;
-        printf("in: %s\r\n", buf);
+        waitpid(-1, &status, WUNTRACED);
     }
+
+    return 0;
 }

@@ -3,7 +3,7 @@ CARGO_CMD = $(CARGO) +nightly
 CC = $(abspath ../../build/musl/bin/musl-gcc)
 LD_FLAGS = -m32 -z max-page-size=0x1000
 
-BINARIES := pic pci pit pty serial xhci devd hid
+BINARIES := pic pci pit pty serial xhci devd hid serviced logd
 PROGRAMS := $(BINARIES:%=../../initrd/bin/%)
 MUSL_LIB_DIR = $(abspath ../../build/musl/lib)
 GCC_LIB_DIR := $(dir $(shell $(CC) -print-libgcc-file-name))
@@ -56,6 +56,7 @@ define COPY_PROGRAM
 	@echo "Copying rust program $(1) to initrd"
 	@mkdir -p $$(dir $$@)
 	@cp target/i686-unknown-linux-musl/release/$(1) ../../initrd/bin/$(1)
+	@strip --strip-all ../../initrd/bin/$(1)
 endef
 
 $(foreach NAME, $(BINARIES), $(eval $(call COPY_PROGRAM,$(NAME))))

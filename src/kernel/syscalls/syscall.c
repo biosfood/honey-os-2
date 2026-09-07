@@ -48,6 +48,11 @@ extern uintptr_t handleMmapSyscall, handleMunmapSyscall;
 extern uintptr_t handleExecSyscall;
 extern uintptr_t handleSetThreadPointerSyscall;
 
+void handleYieldSyscall(ProcessThread *thread) {
+    thread->returnValue = 0;
+    listAdd(&threads_to_process, thread);
+}
+
 void (*syscallHandlers[])(ProcessThread *) = {
     0,
     NULL,
@@ -73,7 +78,7 @@ void (*syscallHandlers[])(ProcessThread *) = {
     NULL,
     NULL,
     (void *) &handleForkSyscall,
-    NULL,
+    (void *) &handleYieldSyscall,
     (void *) &handlePthreadCreateSyscall,
     (void *) &handleOpenSyscall,
     (void *) &handleReadSyscall,

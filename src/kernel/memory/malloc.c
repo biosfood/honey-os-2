@@ -62,6 +62,7 @@ void *_malloc(AllocationBlock *allocationData[12], uint32_t size) {
                 break;
             }
         }
+        block->allocatedCoarse = ~0;
     end:
         last = block;
         block = block->next;

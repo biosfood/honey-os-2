@@ -22,3 +22,5 @@ resolver = "2"
 panic = "abort"
 opt-level = 3
 debug = "full"
+lto = true
+codegen-units = 1

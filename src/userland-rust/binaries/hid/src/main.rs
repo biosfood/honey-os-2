@@ -103,6 +103,28 @@ fn main() {
         mkfifo(b"/dev/hid/keyboard\0".as_ptr(), 0);
     }
 
+    // Open endpoint FIFO immediately so kernel buffers early incoming packets
+    let ep_path = format!("{}/ep01_in", slot_dir);
+    let mut ep_in = {
+        let mut file_opt = None;
+        for _ in 0..50 {
+            if let Ok(f) = File::open(&ep_path) {
+                file_opt = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match file_opt {
+            Some(f) => f,
+            None => {
+                eprintln!("Failed to open endpoint FIFO at {}", ep_path);
+                unsafe {
+                    exit(1);
+                }
+            }
+        }
+    };
+
     // Read report descriptor - strictly required, no fallbacks
     let desc_path = format!("{}/report_desc", slot_dir);
     let mut bytes = Vec::new();
@@ -126,28 +148,6 @@ fn main() {
     let descriptor = ReportDescriptorParser::parse(&bytes);
     let mut decoder = ReportDecoder::new(descriptor);
 
-    // Open endpoint FIFO
-    let ep_path = format!("{}/ep01_in", slot_dir);
-    let mut ep_in = {
-        let mut file_opt = None;
-        for _ in 0..50 {
-            if let Ok(f) = File::open(&ep_path) {
-                file_opt = Some(f);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        match file_opt {
-            Some(f) => f,
-            None => {
-                eprintln!("Failed to open endpoint FIFO at {}", ep_path);
-                unsafe {
-                    exit(1);
-                }
-            }
-        }
-    };
-
     // Open /dev/tty1/in and FIFOs
     let mut tty1_in = OpenOptions::new().write(true).open("/dev/tty1/in").ok();
     let mut events_fifo = OpenOptions::new().write(true).open("/dev/hid/events").ok();
@@ -162,7 +162,7 @@ fn main() {
     loop {
         let n = match ep_in.read(&mut buf) {
             Ok(0) => {
-                eprintln!("Device disconnected (EOF) at {}", slot_dir);
+                println!("Device disconnected (EOF) at {}", slot_dir);
                 break;
             }
             Ok(n) => n,
@@ -170,9 +170,10 @@ fn main() {
                 if e.kind() == std::io::ErrorKind::BrokenPipe
                     || e.kind() == std::io::ErrorKind::UnexpectedEof
                 {
-                    eprintln!("Pipe closed: {}", e);
+                    println!("Pipe closed: {}", e);
                     break;
                 }
+                println!("Error {}", e);
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -182,6 +183,7 @@ fn main() {
         for event in &events {
             let line = event.to_line();
             write_fifo(&mut events_fifo, "/dev/hid/events", &line);
+            println!("received event {:?}", event);
 
             match event {
                 HidEvent::MouseMove { .. }
@@ -215,7 +217,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use honeyos_hid::MOUSE_REPORT_DESCRIPTOR;
+    use honeyos_hid::{KEYBOARD_REPORT_DESCRIPTOR, MOUSE_REPORT_DESCRIPTOR};
     use super::*;
 
     #[test]

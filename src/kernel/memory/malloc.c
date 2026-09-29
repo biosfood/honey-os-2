@@ -34,6 +34,7 @@ void *_malloc(AllocationBlock *allocationData[12], uint32_t size) {
             if (last) {
                 block->previous = last;
                 last->next = block;
+                allocationData[sizeBit] = block;
             } else {
                 allocationData[sizeBit] = block;
                 block->previous = NULL;
@@ -41,6 +42,9 @@ void *_malloc(AllocationBlock *allocationData[12], uint32_t size) {
             block->magic = ALLOCATION_MAGIC;
         }
         if (block->allocatedCoarse == ~0) {
+            if (block == allocationData[sizeBit] && block->next) {
+                allocationData[sizeBit] = block->next;
+            }
             goto end;
         }
         bool abort = false;
@@ -63,6 +67,9 @@ void *_malloc(AllocationBlock *allocationData[12], uint32_t size) {
             }
         }
         block->allocatedCoarse = ~0;
+        if (block == allocationData[sizeBit] && block->next) {
+            allocationData[sizeBit] = block->next;
+        }
     end:
         last = block;
         block = block->next;
@@ -81,6 +88,13 @@ void free(void *location) {
     uint16_t index = (uint16_t)((uintptr_t)location & 0xFFF) / block->blockSize;
     uint8_t coarse = index / 32;
     uint8_t fine = index % 32;
+    bool wasFull = (block->allocatedCoarse == ~0);
     block->allocatedFine[coarse] &= ~(1 << fine);
     block->allocatedCoarse &= ~(1 << coarse);
+    if (wasFull) {
+        uint32_t sizeBit = LOG2(block->blockSize);
+        if (sizeBit < 12) {
+            allocationData[sizeBit] = block;
+        }
+    }
 }

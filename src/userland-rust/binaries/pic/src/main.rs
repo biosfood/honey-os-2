@@ -111,13 +111,11 @@ fn handler(irq: u8, fifos: Arc<IrqFifos>) {
         File::open(&interrupt_path[..interrupt_path.len() - 1]).unwrap();
 
     let mut control_master = OpenOptions::new()
-        .read(true)
         .write(true)
         .open("/dev/port/0x20")
         .unwrap();
 
     let mut control_slave = OpenOptions::new()
-        .read(true)
         .write(true)
         .open("/dev/port/0xA0")
         .unwrap();
@@ -128,37 +126,18 @@ fn handler(irq: u8, fifos: Arc<IrqFifos>) {
             continue;
         }
 
-        // Read ISR from master and slave PIC
-        let command = [0x0Bu8];
-        control_master.write_all(&command).unwrap();
-        let mut master_isr = [0u8; 1];
-        control_master.read_exact(&mut master_isr).unwrap();
+        let signal = [b'1'];
+        let _ = (&fifos.hex[irq as usize]).write_all(&signal);
+        let _ = (&fifos.dec[irq as usize]).write_all(&signal);
 
-        control_slave.write_all(&command).unwrap();
-        let mut slave_isr = [0u8; 1];
-        control_slave.read_exact(&mut slave_isr).unwrap();
-
-        let isr = ((slave_isr[0] as u16) << 8) | (master_isr[0] as u16);
-        let mut send_pic2_eoi = false;
-
-        for index in 0..16 {
-            if (isr & (1 << index)) == 0 {
-                continue;
-            }
-            if index >= 8 {
-                send_pic2_eoi = true;
-            }
-            let signal = [b'1'];
-            let _ = (&fifos.hex[index]).write_all(&signal);
-            let _ = (&fifos.dec[index]).write_all(&signal);
-        }
-
-        if isr != 0 {
-            let eoi = [0x20u8];
-            control_master.write_all(&eoi).unwrap();
-            if send_pic2_eoi {
-                control_slave.write_all(&eoi).unwrap();
-            }
+        if irq >= 8 {
+            let slave_eoi = [0x60 | (irq - 8)];
+            let _ = control_slave.write_all(&slave_eoi);
+            let master_eoi = [0x62]; // Specific EOI for IRQ 2 (cascade)
+            let _ = control_master.write_all(&master_eoi);
+        } else {
+            let master_eoi = [0x60 | irq];
+            let _ = control_master.write_all(&master_eoi);
         }
     }
 }

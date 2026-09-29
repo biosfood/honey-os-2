@@ -12,7 +12,7 @@ use honeyos_usb::{
     parse_configuration, parse_string_descriptor, ConfigurationDescriptor, DeviceDescriptor,
     ParsedInterface,
 };
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 
 extern "C" {
@@ -32,7 +32,8 @@ pub struct ActiveInterruptEndpoint {
     pub ep_index: usize,
     pub endpoint_number: u8,
     pub max_packet_size: u16,
-    pub dma_buffer: DmaBuffer,
+    pub dma_buffers: Vec<DmaBuffer>,
+    pub fifo_file: Option<File>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,16 +252,9 @@ impl XhciController {
                 }
             }
 
-            // Block waiting for IRQ via honeyos-pic
-            if let Some(ref mut sub) = self.irq_sub {
-                if sub.wait().is_ok() {
-                    continue;
-                }
-            }
-
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        Err("Timeout waiting for event via IRQ".to_string())
+        Err("Timeout waiting for event".to_string())
     }
 
     pub fn send_command(&mut self, trb: Trb) -> Result<Trb, String> {
@@ -840,15 +834,23 @@ impl XhciController {
                 for ep in &iface.endpoints {
                     if ep.is_in && ep.transfer_type == 3 {
                         let ep_index = ((ep.endpoint_number as usize) * 2) - 1 + (if ep.is_in { 1 } else { 0 });
-                        if let Ok(dma_buf) = DmaBuffer::allocate(1) {
-                            let dma_phys = dma_buf.phys_addr();
+                        const IN_FLIGHT_TRBS: usize = 4;
+                        let mut dma_buffers = Vec::with_capacity(IN_FLIGHT_TRBS);
+                        for _ in 0..IN_FLIGHT_TRBS {
+                            if let Ok(dma_buf) = DmaBuffer::allocate(1) {
+                                dma_buffers.push(dma_buf);
+                            }
+                        }
+                        if !dma_buffers.is_empty() {
                             if let Some(ref mut ring) = self.endpoint_rings[slot_id as usize][ep_index] {
-                                let trb = Trb {
-                                    parameter: dma_phys as u64,
-                                    status: ep.max_packet_size as u32,
-                                    control: (TRB_NORMAL << 10) | TRB_IOC | TRB_ISP,
-                                };
-                                ring.enqueue(trb);
+                                for buf in &dma_buffers {
+                                    let trb = Trb {
+                                        parameter: buf.phys_addr() as u64,
+                                        status: ep.max_packet_size as u32,
+                                        control: (TRB_NORMAL << 10) | TRB_IOC | TRB_ISP,
+                                    };
+                                    ring.enqueue(trb);
+                                }
                                 self.regs.ring_doorbell(slot_id, (ep_index + 1) as u32);
 
                                 self.active_interrupt_endpoints.push(ActiveInterruptEndpoint {
@@ -856,7 +858,8 @@ impl XhciController {
                                     ep_index,
                                     endpoint_number: ep.endpoint_number,
                                     max_packet_size: ep.max_packet_size,
-                                    dma_buffer: dma_buf,
+                                    dma_buffers,
+                                    fifo_file: None,
                                 });
                             }
                         }
@@ -932,7 +935,7 @@ impl XhciController {
         if let Some(pos) = self.active_interrupt_endpoints.iter().position(|e| {
             e.slot_id == slot_id && ((e.ep_index + 1) as u8) == ep_id
         }) {
-            let ep = &self.active_interrupt_endpoints[pos];
+            let ep = &mut self.active_interrupt_endpoints[pos];
             let residual = (ev.status & 0x00FF_FFFF) as usize;
             let max_len = ep.max_packet_size as usize;
             let len = if residual <= max_len && residual > 0 {
@@ -943,21 +946,26 @@ impl XhciController {
                 max_len
             };
 
-            let data = ep.dma_buffer.as_slice()[..len].to_vec();
-            let fifo_path = format!("/dev/usb/{}/ep{:02x}_in", slot_id, ep.endpoint_number);
-            let dma_phys = ep.dma_buffer.phys_addr();
-            let max_packet_size = ep.max_packet_size;
             let ep_index = ep.ep_index;
+            let max_packet_size = ep.max_packet_size;
+            let endpoint_number = ep.endpoint_number;
 
-            if len > 0 {
-                if let Ok(mut f) = OpenOptions::new().write(true).open(&fifo_path) {
-                    let _ = f.write_all(&data);
-                    let _ = f.flush();
-                }
-            }
+            // Re-enqueue replacement TRB immediately before file I/O to eliminate latency gap
+            let data = if let Some(ref mut ring) = self.endpoint_rings[slot_id as usize][ep_index] {
+                let ring_base = ring.phys_addr() as u64;
+                let completed_buf_phys = if ev.parameter >= ring_base && ev.parameter < ring_base + (ring.size as u64 * 16) {
+                    let trb_index = ((ev.parameter - ring_base) / 16) as usize;
+                    ring.read_trb(trb_index).parameter
+                } else {
+                    ev.parameter
+                };
 
-            // Re-enqueue Normal TRB and ring doorbell again
-            if let Some(ref mut ring) = self.endpoint_rings[slot_id as usize][ep_index] {
+                let target_buf = ep.dma_buffers.iter()
+                    .find(|b| (b.phys_addr() as u64) == completed_buf_phys)
+                    .unwrap_or(&ep.dma_buffers[0]);
+                let dma_phys = target_buf.phys_addr();
+                let data = target_buf.as_slice()[..len].to_vec();
+
                 let trb = Trb {
                     parameter: dma_phys as u64,
                     status: max_packet_size as u32,
@@ -965,6 +973,23 @@ impl XhciController {
                 };
                 ring.enqueue(trb);
                 self.regs.ring_doorbell(slot_id, (ep_index + 1) as u32);
+
+                data
+            } else {
+                return;
+            };
+
+            // Stream data to persistent FIFO file descriptor
+            if len > 0 {
+                let fifo_path = format!("/dev/usb/{}/ep{:02x}_in", slot_id, endpoint_number);
+                if ep.fifo_file.is_none() {
+                    ep.fifo_file = OpenOptions::new().write(true).open(&fifo_path).ok();
+                }
+                if let Some(ref mut f) = ep.fifo_file {
+                    if f.write_all(&data).is_err() || f.flush().is_err() {
+                        ep.fifo_file = None;
+                    }
+                }
             }
         }
     }

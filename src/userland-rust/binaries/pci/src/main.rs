@@ -323,8 +323,9 @@ mod tests {
         let parts: Vec<&str> = s.split('\0').collect();
         assert_eq!(parts[0], "ACTION=add");
         assert_eq!(parts[1], "DEVPATH=/devices/pci/00:04.0");
-        assert_eq!(parts[2], "SUBSYSTEM=pci");
-        assert_eq!(parts[3], "PCI_ID=1b36:000d");
-        assert_eq!(parts[4], "PCI_CLASS=0c:03:30");
+        assert_eq!(parts[2], "DEVNAME=/dev/pci/00:04.0");
+        assert_eq!(parts[3], "SUBSYSTEM=pci");
+        assert_eq!(parts[4], "PCI_ID=1b36:000d");
+        assert_eq!(parts[5], "PCI_CLASS=0c:03:30");
     }
 }

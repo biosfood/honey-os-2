@@ -135,7 +135,11 @@ FileOperationStatus mountlist_get_file(FileSystem *file_system, char *path,
                                        uint32_t options) {
     if (!*scratchpad) {
         *scratchpad = malloc(sizeof(struct MountlistGetState));
-        ((struct MountlistGetState *)*scratchpad)->stage = MOUNTLIST_GET_PRE;
+        struct MountlistGetState *init_state = *scratchpad;
+        init_state->stage = MOUNTLIST_GET_PRE;
+        init_state->current_path = NULL;
+        init_state->fs_scratchpad = NULL;
+        init_state->symlink_read = NULL;
     }
     struct MountlistGetState *state = *scratchpad;
     switch (state->stage) {
@@ -207,45 +211,75 @@ FileOperationStatus mountlist_get_file(FileSystem *file_system, char *path,
                                            0, thread, NULL, &bytes_read);
         state->stage = MOUNTLIST_READ_SYMLINK_POST;
         return FILE_OPERATION_WILL_SCHEDULE;
-    case MOUNTLIST_READ_SYMLINK_POST:
-        char *new;
+    case MOUNTLIST_READ_SYMLINK_POST: {
+        char *new = NULL;
         char *remainder = state->current_path + strlen(state->current_path) + 1;
+        bool has_remainder = (remainder[0] != '\0');
+
         if (state->symlink_read[0] == '/') {
-            new = combineStrings(state->symlink_read, remainder);
+            if (has_remainder) {
+                uint32_t sym_len = strlen(state->symlink_read);
+                if (sym_len > 0 && state->symlink_read[sym_len - 1] == '/') {
+                    new = combineStrings(state->symlink_read, remainder);
+                } else {
+                    char *tmp = combineStrings(state->symlink_read, "/");
+                    new = combineStrings(tmp, remainder);
+                    free(tmp);
+                }
+            } else {
+                new = combineStrings(state->symlink_read, "");
+            }
         } else {
             last_slash_position = get_last_slash_position(state->current_path);
             if (last_slash_position == 0) {
-                new = combineStrings("/", state->symlink_read);
+                char *base = combineStrings("/", state->symlink_read);
+                if (has_remainder) {
+                    char *tmp = combineStrings(base, "/");
+                    new = combineStrings(tmp, remainder);
+                    free(base);
+                    free(tmp);
+                } else {
+                    new = base;
+                }
             } else {
                 state->current_path[last_slash_position] = 0;
-                // new = state->current_path + '/' + state->symlink_read + '/' +
-                // remainder
-                uint32_t current_path_length = strlen(state->current_path);
-                uint32_t symlink_length = strlen(state->symlink_read);
-                uint32_t remainder_length = strlen(remainder);
-                new = malloc(current_path_length + 1 + symlink_length + 1 +
-                             remainder_length);
-                memcpy(state->current_path, new, current_path_length);
-                new[current_path_length] = '/';
-                memcpy(state->symlink_read, new + current_path_length + 1,
-                       symlink_length);
-                new[current_path_length + symlink_length + 1] = '/';
-                memcpy(remainder,
-                       new + current_path_length + 1 + symlink_length + 1,
-                       remainder_length);
+                char *tmp1 = combineStrings(state->current_path, "/");
+                char *tmp2 = combineStrings(tmp1, state->symlink_read);
+                free(tmp1);
+                if (has_remainder) {
+                    char *tmp3 = combineStrings(tmp2, "/");
+                    new = combineStrings(tmp3, remainder);
+                    free(tmp2);
+                    free(tmp3);
+                } else {
+                    new = tmp2;
+                }
             }
         }
+
         free(state->current_path);
         state->current_path = malloc(strlen(new) + 2);
         memcpy(new, state->current_path, strlen(new) + 1);
         state->current_path[strlen(new) + 1] = 0;
         clean_path(state->current_path);
+        free(new);
+
+        free(state->symlink_read);
+        state->symlink_read = NULL;
+        *result = NULL;
+
         state->stage = MOUNTLIST_GET_FILE;
         break;
+    }
     case MOUNTLIST_GET_POST:
     end:
+        if (state->symlink_read) {
+            free(state->symlink_read);
+            state->symlink_read = NULL;
+        }
         free(state->current_path);
         free(state);
+        *scratchpad = NULL;
         return FILE_OPERATION_DONE;
     }
     listAdd(&threads_to_process, thread);

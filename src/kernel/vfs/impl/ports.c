@@ -120,7 +120,7 @@ end:
     listAdd(&threads_to_process, thread);
 }
 
-uint32_t port_getattr(File *file, struct stat *buf) {
+uint32_t port_getattr(File *file, struct stat *buf, struct ProcessThread *thread) {
     buf->st_uid = U32(file);
     buf->st_size = 1;
     return sizeof(struct stat);

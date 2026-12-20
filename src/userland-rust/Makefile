@@ -1,5 +1,5 @@
 CARGO = cargo
-CARGO_CMD = $(CARGO) +nightly
+CARGO_CMD ?= $(CARGO) +nightly
 CC = $(abspath ../../build/musl/bin/musl-gcc)
 LD_FLAGS = -m32 -z max-page-size=0x1000
 

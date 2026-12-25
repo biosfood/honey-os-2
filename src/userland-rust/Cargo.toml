@@ -6,6 +6,7 @@ members = [
     "libraries/honeyos-usb",
     "libraries/honeyos-hid",
     "libraries/honeyos-userfs",
+    "libraries/honeyos-net",
     "binaries/pic",
     "binaries/pci",
     "binaries/pit",
@@ -18,7 +19,12 @@ members = [
     "binaries/logd",
     "binaries/userfs-test",
     "binaries/e1000",
-    "binaries/netd",
+    "binaries/ethd",
+    "binaries/ipd",
+    "binaries/icmpd",
+    "binaries/udpd",
+    "binaries/tcpd",
+    "binaries/net-echo",
 ]
 resolver = "2"
 

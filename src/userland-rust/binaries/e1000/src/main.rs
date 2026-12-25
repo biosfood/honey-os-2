@@ -1,6 +1,5 @@
-use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::ptr::{null_mut, read_volatile, write_volatile};
 use std::sync::atomic::{fence, Ordering};
@@ -9,17 +8,13 @@ use std::thread;
 use std::time::Duration;
 
 use honeyos_dma::DmaBuffer;
+use honeyos_net::{ensure_dir_all, ensure_fifo, format_mac};
 use honeyos_pci::PciDevice;
 use honeyos_pic::IrqSubscription;
-use honeyos_userfs::{FileType, OpenReply, Request, UserFsMount, UserFsResponder};
 
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const MAP_SHARED: i32 = 1;
-
-const ENOENT: i32 = 2;
-const EBADF: i32 = 9;
-const EINVAL: i32 = 22;
 
 extern "C" {
     fn mmap(
@@ -57,30 +52,25 @@ const REG_MTA_BASE: usize = 0x5200;
 const REG_RAL0: usize = 0x5400;
 const REG_RAH0: usize = 0x5404;
 
-// Control register bits
 const CTRL_ASDE: u32 = 1 << 5;
 const CTRL_SLU: u32 = 1 << 6;
 const CTRL_RST: u32 = 1 << 26;
 
-// Receive control bits
 const RCTL_EN: u32 = 1 << 1;
 const RCTL_BAM: u32 = 1 << 15;
 const RCTL_BSIZE_2048: u32 = 0 << 16;
 const RCTL_SECRC: u32 = 1 << 26;
 
-// Transmit control bits
 const TCTL_EN: u32 = 1 << 1;
 const TCTL_PSP: u32 = 1 << 3;
 const TCTL_CT_SHIFT: u32 = 4;
 const TCTL_COLD_SHIFT: u32 = 12;
 
-// Interrupt mask bits
 const IMS_LSC: u32 = 1 << 2;
 const IMS_RXDMT0: u32 = 1 << 4;
 const IMS_RXO: u32 = 1 << 6;
 const IMS_RXT0: u32 = 1 << 7;
 
-// Descriptor flags
 const RXD_STAT_DD: u8 = 1 << 0;
 const TXD_CMD_EOP: u8 = 1 << 0;
 const TXD_CMD_IFCS: u8 = 1 << 1;
@@ -177,8 +167,6 @@ struct E1000Device {
     tx_ring: DmaBuffer,
     tx_bufs: Vec<DmaBuffer>,
     tx_cur: usize,
-    rx_queue: VecDeque<Vec<u8>>,
-    pending_reads: VecDeque<(u32, u32)>,
 }
 
 impl E1000Device {
@@ -196,7 +184,6 @@ impl E1000Device {
         );
         let mmio = MmioRegion::map(bar.phys_base, bar.size)?;
 
-        // Disable interrupts and reset NIC
         mmio.write32(REG_IMC, 0xFFFF_FFFF);
         let _ = mmio.read32(REG_ICR);
 
@@ -210,10 +197,8 @@ impl E1000Device {
         mmio.write32(REG_IMC, 0xFFFF_FFFF);
         let _ = mmio.read32(REG_ICR);
 
-        // Set Link Up + Auto-Speed Detection
         mmio.write32(REG_CTRL, CTRL_SLU | CTRL_ASDE);
 
-        // Read MAC address (RAL0/RAH0 first, EEPROM fallback)
         let mac = Self::read_mac(&mmio);
         let ral = (mac[0] as u32)
             | ((mac[1] as u32) << 8)
@@ -223,12 +208,10 @@ impl E1000Device {
         mmio.write32(REG_RAL0, ral);
         mmio.write32(REG_RAH0, rah);
 
-        // Clear multicast table
         for i in 0..128 {
             mmio.write32(REG_MTA_BASE + i * 4, 0);
         }
 
-        // Allocate RX ring + buffers
         let rx_ring = DmaBuffer::allocate(1)?;
         let mut rx_bufs = Vec::with_capacity(RX_DESC_COUNT);
         let rx_descs = rx_ring.virt_ptr() as *mut RxDesc;
@@ -254,7 +237,6 @@ impl E1000Device {
         mmio.write32(REG_RDH, 0);
         mmio.write32(REG_RDT, (RX_DESC_COUNT - 1) as u32);
 
-        // Allocate TX ring + buffers
         let tx_ring = DmaBuffer::allocate(1)?;
         let mut tx_bufs = Vec::with_capacity(TX_DESC_COUNT);
         let tx_descs = tx_ring.virt_ptr() as *mut TxDesc;
@@ -281,7 +263,6 @@ impl E1000Device {
         mmio.write32(REG_TDH, 0);
         mmio.write32(REG_TDT, 0);
 
-        // Enable RX and TX
         mmio.write32(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_BSIZE_2048 | RCTL_SECRC);
         mmio.write32(REG_TIPG, 10 | (8 << 10) | (6 << 20));
         mmio.write32(
@@ -291,8 +272,9 @@ impl E1000Device {
 
         let status = mmio.read32(REG_STATUS);
         println!(
-            "e1000 initialized: MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, STATUS=0x{:08x}",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], status
+            "e1000 initialized: MAC={}, STATUS=0x{:08x}",
+            format_mac(mac),
+            status
         );
 
         Ok(Self {
@@ -304,8 +286,6 @@ impl E1000Device {
             tx_ring,
             tx_bufs,
             tx_cur: 0,
-            rx_queue: VecDeque::new(),
-            pending_reads: VecDeque::new(),
         })
     }
 
@@ -390,14 +370,13 @@ impl E1000Device {
         frames
     }
 
-    fn transmit(&mut self, frame: &[u8]) -> Result<u32, i32> {
+    fn transmit(&mut self, frame: &[u8]) {
         if frame.is_empty() || frame.len() > MAX_FRAME_SIZE {
-            return Err(EINVAL);
+            return;
         }
         let tx_descs = self.tx_ring.virt_ptr() as *mut TxDesc;
         let idx = self.tx_cur;
 
-        // Wait briefly if ring slot is still in flight
         for _ in 0..10_000 {
             fence(Ordering::SeqCst);
             let desc = unsafe { read_volatile(tx_descs.add(idx)) };
@@ -424,22 +403,7 @@ impl E1000Device {
 
         self.tx_cur = (self.tx_cur + 1) % TX_DESC_COUNT;
         self.mmio.write32(REG_TDT, self.tx_cur as u32);
-        Ok(frame.len() as u32)
     }
-
-    fn mac_string(&self) -> String {
-        format!(
-            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
-            self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5]
-        )
-    }
-}
-
-enum HandleKind {
-    Root,
-    Frames,
-    Mac,
-    Mtu,
 }
 
 fn emit_net_uevent(pci_dev: &PciDevice, iface: &str, devname: &str) {
@@ -449,31 +413,19 @@ fn emit_net_uevent(pci_dev: &PciDevice, iface: &str, devname: &str) {
     );
     let mut datagram = Vec::new();
     for entry in [
-        format!("ACTION=add"),
+        "ACTION=add".to_string(),
         format!("DEVPATH={}", devpath),
-        format!("SUBSYSTEM=net"),
+        "SUBSYSTEM=net".to_string(),
         format!("DEVNAME={}", devname),
         format!("INTERFACE={}", iface),
     ] {
         datagram.extend_from_slice(entry.as_bytes());
         datagram.push(0);
     }
-    datagram.push(0); // double-NUL terminates a devd uevent datagram
+    datagram.push(0);
     if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/uevent") {
         let _ = f.write_all(&datagram);
         let _ = f.flush();
-    }
-}
-
-fn deliver_rx_frames(dev: &mut E1000Device, responder: &UserFsResponder) {
-    let new_frames = dev.poll_rx();
-    for frame in new_frames {
-        if let Some((req_id, max_size)) = dev.pending_reads.pop_front() {
-            let len = frame.len().min(max_size as usize);
-            let _ = responder.reply_read(req_id, &frame[..len]);
-        } else if dev.rx_queue.len() < 128 {
-            dev.rx_queue.push_back(frame);
-        }
     }
 }
 
@@ -509,6 +461,29 @@ fn main() {
         }
     };
 
+    let dev_dir = "/dev/net/eth0";
+    let rx_path = format!("{}/rx", dev_dir);
+    let tx_path = format!("{}/tx", dev_dir);
+    let mac_path = format!("{}/mac", dev_dir);
+    let mtu_path = format!("{}/mtu", dev_dir);
+
+    ensure_dir_all(dev_dir);
+    ensure_fifo(&rx_path);
+    ensure_fifo(&tx_path);
+
+    let mac_str = format!("{}\n", format_mac(dev.lock().unwrap().mac));
+    let _ = fs::write(&mac_path, mac_str.as_bytes());
+    let _ = fs::write(&mtu_path, b"1500\n");
+
+    let mut rx_fifo = OpenOptions::new()
+        .write(true)
+        .open(&rx_path)
+        .expect("Failed to open /dev/net/eth0/rx for write");
+    let mut tx_fifo = OpenOptions::new()
+        .read(true)
+        .open(&tx_path)
+        .expect("Failed to open /dev/net/eth0/tx for read");
+
     let mut irq_sub = match IrqSubscription::subscribe(pci_dev.irq) {
         Ok(sub) => sub,
         Err(e) => {
@@ -517,133 +492,38 @@ fn main() {
         }
     };
 
-    {
-        let d = dev.lock().unwrap();
-        d.enable_interrupts();
-    }
+    dev.lock().unwrap().enable_interrupts();
 
-    let mut mount = match UserFsMount::mount("/dev/net/eth0") {
-        Ok(m) => m,
-        Err(e) => {
-            println!("Failed to mount /dev/net/eth0: {}", e);
-            return;
-        }
-    };
-    let responder = mount.responder();
-
-    // Background IRQ thread drains RX descriptors and wakes blocked /frames readers
-    let irq_dev = Arc::clone(&dev);
-    let irq_resp = responder.clone();
+    // RX thread: hardware IRQ -> fan-out FIFO /dev/net/eth0/rx
+    let rx_dev = Arc::clone(&dev);
     thread::spawn(move || loop {
         if irq_sub.wait().is_err() {
             thread::sleep(Duration::from_millis(5));
             continue;
         }
-        let mut d = irq_dev.lock().unwrap();
-        let _icr = d.mmio.read32(REG_ICR);
-        deliver_rx_frames(&mut d, &irq_resp);
+        let frames = {
+            let mut d = rx_dev.lock().unwrap();
+            let _icr = d.mmio.read32(REG_ICR);
+            d.poll_rx()
+        };
+        for frame in frames {
+            let _ = rx_fifo.write_all(&frame);
+        }
     });
 
-    emit_net_uevent(&pci_dev, "eth0", "/dev/net/eth0");
-    println!("Mounted /dev/net/eth0");
+    emit_net_uevent(&pci_dev, "eth0", dev_dir);
+    println!("Exposed Ethernet FIFOs at {}/{{rx,tx,mac,mtu}}", dev_dir);
     println!("ready");
 
-    let mut next_handle: u64 = 1;
-    let mut handles: HashMap<u64, HandleKind> = HashMap::new();
-
+    // TX loop: read raw Ethernet frames from /dev/net/eth0/tx -> NIC TX ring
+    let mut buf = [0u8; MAX_FRAME_SIZE];
     loop {
-        let req = match mount.next_request() {
-            Ok(r) => r,
-            Err(e) => {
-                println!("e1000 userfs read error: {}", e);
-                break;
+        match tx_fifo.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                dev.lock().unwrap().transmit(&buf[..n]);
             }
-        };
-
-        match req {
-            Request::Open { req_id, path, .. } => {
-                let (kind, file_type, file_size) = match path.as_str() {
-                    "/" => (HandleKind::Root, FileType::Directory, 0),
-                    "/frames" => (HandleKind::Frames, FileType::File, 0),
-                    "/mac" => {
-                        let len = dev.lock().unwrap().mac_string().len() as u32;
-                        (HandleKind::Mac, FileType::File, len)
-                    }
-                    "/mtu" => (HandleKind::Mtu, FileType::File, 5),
-                    _ => {
-                        let _ = responder.reply_err(req_id, ENOENT);
-                        continue;
-                    }
-                };
-                let h = next_handle;
-                next_handle += 1;
-                handles.insert(h, kind);
-                let _ = responder.reply_open(
-                    req_id,
-                    OpenReply {
-                        handle: h,
-                        file_type,
-                        file_size,
-                    },
-                );
-            }
-            Request::Read {
-                req_id,
-                handle,
-                offset,
-                size,
-            } => match handles.get(&handle) {
-                Some(HandleKind::Frames) => {
-                    let mut d = dev.lock().unwrap();
-                    // Poll hardware once in case a frame arrived before IRQ ran
-                    deliver_rx_frames(&mut d, &responder);
-                    if let Some(frame) = d.rx_queue.pop_front() {
-                        let len = frame.len().min(size as usize);
-                        let _ = responder.reply_read(req_id, &frame[..len]);
-                    } else {
-                        d.pending_reads.push_back((req_id, size));
-                    }
-                }
-                Some(HandleKind::Mac) => {
-                    let s = dev.lock().unwrap().mac_string();
-                    let bytes = s.as_bytes();
-                    let start = (offset as usize).min(bytes.len());
-                    let end = (start + size as usize).min(bytes.len());
-                    let _ = responder.reply_read(req_id, &bytes[start..end]);
-                }
-                Some(HandleKind::Mtu) => {
-                    let bytes = b"1500\n";
-                    let start = (offset as usize).min(bytes.len());
-                    let end = (start + size as usize).min(bytes.len());
-                    let _ = responder.reply_read(req_id, &bytes[start..end]);
-                }
-                _ => {
-                    let _ = responder.reply_err(req_id, EBADF);
-                }
-            },
-            Request::Write {
-                req_id,
-                handle,
-                data,
-                ..
-            } => match handles.get(&handle) {
-                Some(HandleKind::Frames) => {
-                    let res = dev.lock().unwrap().transmit(&data);
-                    match res {
-                        Ok(n) => {
-                            let _ = responder.reply_write(req_id, n);
-                        }
-                        Err(e) => {
-                            let _ = responder.reply_err(req_id, e);
-                        }
-                    }
-                }
-                _ => {
-                    let _ = responder.reply_err(req_id, EBADF);
-                }
-            },
-            Request::Close { handle, .. } => {
-                handles.remove(&handle);
+            _ => {
+                thread::yield_now();
             }
         }
     }

@@ -11,9 +11,16 @@ name = "e1000"
 version = "0.1.0"
 dependencies = [
  "honeyos-dma",
+ "honeyos-net",
  "honeyos-pci",
  "honeyos-pic",
- "honeyos-userfs",
+]
+
+[[package]]
+name = "ethd"
+version = "0.1.0"
+dependencies = [
+ "honeyos-net",
 ]
 
 [[package]]
@@ -29,6 +36,10 @@ version = "0.1.0"
 
 [[package]]
 name = "honeyos-hid"
+version = "0.1.0"
+
+[[package]]
+name = "honeyos-net"
 version = "0.1.0"
 
 [[package]]
@@ -48,15 +59,28 @@ name = "honeyos-userfs"
 version = "0.1.0"
 
 [[package]]
+name = "icmpd"
+version = "0.1.0"
+dependencies = [
+ "honeyos-net",
+ "honeyos-userfs",
+]
+
+[[package]]
+name = "ipd"
+version = "0.1.0"
+dependencies = [
+ "honeyos-net",
+ "honeyos-userfs",
+]
+
+[[package]]
 name = "logd"
 version = "0.1.0"
 
 [[package]]
-name = "netd"
+name = "net-echo"
 version = "0.1.0"
-dependencies = [
- "honeyos-userfs",
-]
 
 [[package]]
 name = "pci"
@@ -84,6 +108,22 @@ version = "0.1.0"
 [[package]]
 name = "serviced"
 version = "0.1.0"
+
+[[package]]
+name = "tcpd"
+version = "0.1.0"
+dependencies = [
+ "honeyos-net",
+ "honeyos-userfs",
+]
+
+[[package]]
+name = "udpd"
+version = "0.1.0"
+dependencies = [
+ "honeyos-net",
+ "honeyos-userfs",
+]
 
 [[package]]
 name = "userfs-test"

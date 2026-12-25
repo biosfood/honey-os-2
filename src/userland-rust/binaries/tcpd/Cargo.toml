@@ -1,7 +1,8 @@
 [package]
-name = "netd"
+name = "tcpd"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+honeyos-net = { path = "../../libraries/honeyos-net" }
 honeyos-userfs = { path = "../../libraries/honeyos-userfs" }

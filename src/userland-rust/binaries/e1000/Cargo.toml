@@ -5,6 +5,6 @@ edition = "2021"
 
 [dependencies]
 honeyos-dma = { path = "../../libraries/honeyos-dma" }
+honeyos-net = { path = "../../libraries/honeyos-net" }
 honeyos-pci = { path = "../../libraries/honeyos-pci" }
 honeyos-pic = { path = "../../libraries/honeyos-pic" }
-honeyos-userfs = { path = "../../libraries/honeyos-userfs" }

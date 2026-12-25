@@ -62,6 +62,7 @@ initrd:
 	@mkdir -p initrd/bin initrd/etc
 	@cp etc/devd.rules initrd/etc/devd.rules
 	@cp etc/services.conf initrd/etc/services.conf
+	@cp etc/net.conf initrd/etc/net.conf
 
 
 $(IMAGE_FILE): rootfs/boot/kernel rootfs/initrd.tar

@@ -173,6 +173,9 @@ void procfs_read(ProcessFile *file, void *data, uint32_t size, uint32_t offset,
             memcpy(&file->process->reap_info.exit_code, data, 4);
             *bytes_read = 4;
             file->process->reap_info.reaped = true;
+            if (thread) {
+                listAdd(&threads_to_process, thread);
+            }
         } else {
             fifo_read(data, size, &descriptor->fifo_data, thread, bytes_read);
         }
@@ -189,6 +192,9 @@ void procfs_read(ProcessFile *file, void *data, uint32_t size, uint32_t offset,
             memcpy(&thread_file->thread->join_info.result, data, 4);
             *bytes_read = 4;
             thread_file->thread->join_info.joined = true;
+            if (thread) {
+                listAdd(&threads_to_process, thread);
+            }
         } else {
             fifo_read(data, size, &descriptor->fifo_data, thread, bytes_read);
         }

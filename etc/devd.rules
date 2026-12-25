@@ -3,4 +3,4 @@ ACTION=="add", SUBSYSTEM=="usb", ENV{IFACE0_CLASS}=="3", RUN+="/bin/hid $env{DEV
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVNAME}=="*", RUN+=""
 ACTION=="add", SUBSYSTEM=="pci", ENV{PCI_CLASS}=="0c:03:30", RUN+="/bin/xhci $env{DEVNAME}"
 ACTION=="add", SUBSYSTEM=="pci", ENV{PCI_ID}=="8086:100e", RUN+="/bin/e1000 $env{DEVNAME}"
-ACTION=="add", SUBSYSTEM=="net", RUN+="/bin/ethd $env{DEVNAME}"
+ACTION=="add", SUBSYSTEM=="net", SYMLINK+="/dev/net/eth%n", RUN+="/bin/ethd $env{SYMLINK}"

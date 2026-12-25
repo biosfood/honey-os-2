@@ -24,6 +24,7 @@ pub struct MatchCondition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub conditions: Vec<MatchCondition>,
+    pub symlink: Option<String>,
     pub run: Option<String>,
 }
 
@@ -136,6 +137,7 @@ pub fn parse_rule_line(line: &str) -> Option<Rule> {
     }
 
     let mut conditions = Vec::new();
+    let mut symlink = None;
     let mut run = None;
 
     for token in tokens {
@@ -160,17 +162,25 @@ pub fn parse_rule_line(line: &str) -> Option<Rule> {
             let val_str = token[idx + 2..].trim();
             if key_str.eq_ignore_ascii_case("RUN") {
                 run = Some(unquote(val_str));
+            } else if key_str.eq_ignore_ascii_case("SYMLINK") {
+                symlink = Some(unquote(val_str));
             }
         } else if let Some(idx) = token.find('=') {
             let key_str = token[..idx].trim();
             let val_str = token[idx + 1..].trim();
             if key_str.eq_ignore_ascii_case("RUN") {
                 run = Some(unquote(val_str));
+            } else if key_str.eq_ignore_ascii_case("SYMLINK") {
+                symlink = Some(unquote(val_str));
             }
         }
     }
 
-    Some(Rule { conditions, run })
+    Some(Rule {
+        conditions,
+        symlink,
+        run,
+    })
 }
 
 impl Rule {

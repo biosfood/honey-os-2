@@ -20,6 +20,7 @@ members = [
     "binaries/userfs-test",
     "binaries/e1000",
     "binaries/ethd",
+    "binaries/dhcpc",
     "binaries/ipd",
     "binaries/icmpd",
     "binaries/udpd",

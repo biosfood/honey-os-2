@@ -1,18 +1,218 @@
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::ffi::{c_void, CString};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+extern "C" {
+    fn pipe(fds: *mut i32) -> i32;
+    fn fork() -> i32;
+    fn dup2(oldfd: i32, newfd: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn execv(path: *const u8, argv: *const *const u8) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(status: i32) -> !;
+}
+
 use honeyos_net::{
-    build_arp_packet, build_eth_frame, ensure_fifo, format_ip, format_mac, ip_to_u32, parse_mac,
-    parse_ipv4_packet, ARP_OP_REPLY, ARP_OP_REQUEST, BROADCAST_MAC, ETHERTYPE_ARP, ETHERTYPE_IPV4,
-    ETH_HEADER_LEN,
+    build_arp_packet, build_eth_frame, ensure_fifo, format_ip, format_mac, ip_to_u32, parse_ipv4,
+    parse_ipv4_packet, parse_mac, ARP_OP_REPLY, ARP_OP_REQUEST, BROADCAST_MAC, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, ETH_HEADER_LEN,
 };
 
-const DEFAULT_LOCAL_IP: [u8; 4] = [10, 0, 2, 15];
-const DEFAULT_NETMASK: [u8; 4] = [255, 255, 255, 0];
-const DEFAULT_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+#[derive(Debug, Clone, Copy)]
+struct Ipv4Config {
+    ip: [u8; 4],
+    netmask: [u8; 4],
+    gateway: [u8; 4],
+}
+
+#[derive(Debug, Clone)]
+enum IfacePolicy {
+    Static(Ipv4Config),
+    Dhcp { fallback: Option<Ipv4Config> },
+}
+
+fn parse_net_conf(iface: &str) -> Option<IfacePolicy> {
+    let content = fs::read_to_string("/etc/net.conf").ok()?;
+    let mut wildcard: Option<IfacePolicy> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let target = parts[0];
+        let policy = match parts[1] {
+            "static" if parts.len() == 5 => {
+                let (Some(ip), Some(netmask), Some(gateway)) = (
+                    parse_ipv4(parts[2]),
+                    parse_ipv4(parts[3]),
+                    parse_ipv4(parts[4]),
+                ) else {
+                    continue;
+                };
+                IfacePolicy::Static(Ipv4Config {
+                    ip,
+                    netmask,
+                    gateway,
+                })
+            }
+            "dhcp" if parts.len() == 2 => IfacePolicy::Dhcp { fallback: None },
+            "dhcp" if parts.len() == 6 && parts[2] == "fallback" => {
+                let (Some(ip), Some(netmask), Some(gateway)) = (
+                    parse_ipv4(parts[3]),
+                    parse_ipv4(parts[4]),
+                    parse_ipv4(parts[5]),
+                ) else {
+                    continue;
+                };
+                IfacePolicy::Dhcp {
+                    fallback: Some(Ipv4Config {
+                        ip,
+                        netmask,
+                        gateway,
+                    }),
+                }
+            }
+            _ => continue,
+        };
+
+        if target == iface {
+            return Some(policy);
+        } else if target == "*" && wildcard.is_none() {
+            wildcard = Some(policy);
+        }
+    }
+
+    wildcard
+}
+
+fn run_dhcpc(dev_path: &str) -> Option<Ipv4Config> {
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
+        println!("ethd: pipe() failed for dhcpc");
+        return None;
+    }
+
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        println!("ethd: fork() failed for dhcpc");
+        return None;
+    }
+
+    if pid == 0 {
+        unsafe {
+            close(fds[0]);
+            dup2(fds[1], 1);
+            close(fds[1]);
+
+            let prog = CString::new("/bin/dhcpc").unwrap();
+            let arg1 = CString::new(dev_path).unwrap();
+            let argv = [
+                prog.as_ptr() as *const u8,
+                arg1.as_ptr() as *const u8,
+                std::ptr::null(),
+            ];
+            execv(prog.as_ptr() as *const u8, argv.as_ptr());
+            _exit(127);
+        }
+    }
+
+    unsafe {
+        close(fds[1]);
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    loop {
+        let n = unsafe { read(fds[0], buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    unsafe {
+        close(fds[0]);
+    }
+
+    let mut status: i32 = -1;
+    unsafe {
+        waitpid(pid, &mut status, 0);
+    }
+    if status != 0 {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&out);
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    Some(Ipv4Config {
+        ip: parse_ipv4(parts[0])?,
+        netmask: parse_ipv4(parts[1])?,
+        gateway: parse_ipv4(parts[2])?,
+    })
+}
+
+fn resolve_interface_config(iface: &str, dev_path: &str) -> Option<Ipv4Config> {
+    let policy = match parse_net_conf(iface) {
+        Some(p) => p,
+        None => {
+            println!("No /etc/net.conf rule for '{}', trying DHCP", iface);
+            IfacePolicy::Dhcp { fallback: None }
+        }
+    };
+
+    match policy {
+        IfacePolicy::Static(cfg) => {
+            println!(
+                "Loaded static config from /etc/net.conf for {}: {}/{} gw {}",
+                iface,
+                format_ip(cfg.ip),
+                ip_to_u32(cfg.netmask).count_ones(),
+                format_ip(cfg.gateway)
+            );
+            Some(cfg)
+        }
+        IfacePolicy::Dhcp { fallback } => {
+            println!("Running one-shot /bin/dhcpc on {}...", dev_path);
+            if let Some(lease) = run_dhcpc(dev_path) {
+                println!(
+                    "DHCP lease acquired for {}: {}/{} gw {}",
+                    iface,
+                    format_ip(lease.ip),
+                    ip_to_u32(lease.netmask).count_ones(),
+                    format_ip(lease.gateway)
+                );
+                Some(lease)
+            } else if let Some(fb) = fallback {
+                println!(
+                    "DHCP timed out on {}, using fallback static config: {}/{} gw {}",
+                    iface,
+                    format_ip(fb.ip),
+                    ip_to_u32(fb.netmask).count_ones(),
+                    format_ip(fb.gateway)
+                );
+                Some(fb)
+            } else {
+                println!("DHCP failed on {} and no fallback configured", iface);
+                None
+            }
+        }
+    }
+}
 
 struct EthLinkState {
     mac: [u8; 6],
@@ -24,12 +224,12 @@ struct EthLinkState {
 }
 
 impl EthLinkState {
-    fn new(mac: [u8; 6]) -> Self {
+    fn new(mac: [u8; 6], cfg: Ipv4Config) -> Self {
         Self {
             mac,
-            local_ip: DEFAULT_LOCAL_IP,
-            netmask: DEFAULT_NETMASK,
-            gateway: DEFAULT_GATEWAY,
+            local_ip: cfg.ip,
+            netmask: cfg.netmask,
+            gateway: cfg.gateway,
             arp_cache: HashMap::new(),
             pending_arp_tx: HashMap::new(),
         }
@@ -41,7 +241,7 @@ impl EthLinkState {
     }
 
     fn next_hop(&self, dst_ip: [u8; 4]) -> [u8; 4] {
-        if self.is_in_local_subnet(dst_ip) {
+        if self.is_in_local_subnet(dst_ip) || self.gateway == [0, 0, 0, 0] {
             dst_ip
         } else {
             self.gateway
@@ -97,17 +297,30 @@ fn handle_arp(pkt: &[u8], st: &mut EthLinkState, eth_tx: &Arc<Mutex<File>>) {
     }
 }
 
-fn register_routes_with_ipd(iface: &str, ip_tx_path: &str) {
-    let cmds = format!(
-        "add {} 10.0.2.0 255.255.255.0 {} 0.0.0.0 {}\nadd {} 0.0.0.0 0.0.0.0 {} {} {}\n",
+fn register_routes_with_ipd(iface: &str, cfg: Ipv4Config, ip_tx_path: &str) {
+    let network = [
+        cfg.ip[0] & cfg.netmask[0],
+        cfg.ip[1] & cfg.netmask[1],
+        cfg.ip[2] & cfg.netmask[2],
+        cfg.ip[3] & cfg.netmask[3],
+    ];
+    let mut cmds = format!(
+        "add {} {} {} {} 0.0.0.0 {}\n",
         iface,
-        format_ip(DEFAULT_LOCAL_IP),
+        format_ip(network),
+        format_ip(cfg.netmask),
+        format_ip(cfg.ip),
         ip_tx_path,
-        iface,
-        format_ip(DEFAULT_LOCAL_IP),
-        format_ip(DEFAULT_GATEWAY),
-        ip_tx_path
     );
+    if cfg.gateway != [0, 0, 0, 0] {
+        cmds.push_str(&format!(
+            "add {} 0.0.0.0 0.0.0.0 {} {} {}\n",
+            iface,
+            format_ip(cfg.ip),
+            format_ip(cfg.gateway),
+            ip_tx_path
+        ));
+    }
     loop {
         if let Ok(mut f) = OpenOptions::new().write(true).open("/net/route/register") {
             if f.write_all(cmds.as_bytes()).is_ok() {
@@ -147,6 +360,10 @@ fn main() {
         thread::yield_now();
     };
 
+    let Some(cfg) = resolve_interface_config(&iface, &dev_path) else {
+        return;
+    };
+
     let eth_rx_path = format!("{}/rx", dev_path);
     let eth_tx_path = format!("{}/tx", dev_path);
     let mut eth_rx = OpenOptions::new()
@@ -160,7 +377,6 @@ fn main() {
             .expect("Failed to open NIC tx FIFO"),
     ));
 
-    // Per-interface IP TX FIFO (ipd writes routed IPv4 packets here)
     let ip_if_tx_path = format!("/net/if/{}/tx", iface);
     ensure_fifo(&ip_if_tx_path);
     let mut ip_if_tx_reader = OpenOptions::new()
@@ -168,7 +384,6 @@ fn main() {
         .open(&ip_if_tx_path)
         .expect("Failed to open per-interface IP tx FIFO");
 
-    // Global IP RX FIFO (ethd writes stripped IPv4 packets here)
     let mut ip_rx_writer = loop {
         if let Ok(f) = OpenOptions::new().write(true).open("/net/ip/rx") {
             break f;
@@ -176,16 +391,17 @@ fn main() {
         thread::yield_now();
     };
 
-    register_routes_with_ipd(&iface, &ip_if_tx_path);
+    register_routes_with_ipd(&iface, cfg, &ip_if_tx_path);
 
-    let state = Arc::new(Mutex::new(EthLinkState::new(mac)));
+    let state = Arc::new(Mutex::new(EthLinkState::new(mac, cfg)));
 
     println!(
-        "Bridged {} ({}, IP {}, GW {}) <-> /net/ip/{{rx,tx}}",
+        "Bridged {} ({}, IP {}/{}, GW {}) <-> /net/ip/{{rx,tx}}",
         iface,
         format_mac(mac),
-        format_ip(DEFAULT_LOCAL_IP),
-        format_ip(DEFAULT_GATEWAY)
+        format_ip(cfg.ip),
+        ip_to_u32(cfg.netmask).count_ones(),
+        format_ip(cfg.gateway)
     );
 
     // RX thread: Ethernet frame -> ARP handling or strip L2 header -> /net/ip/rx
@@ -215,7 +431,8 @@ fn main() {
                                 }
                                 if st.is_in_local_subnet(hdr.src_ip) {
                                     st.arp_cache.insert(hdr.src_ip, src_mac);
-                                    if let Some(mut queued) = st.pending_arp_tx.remove(&hdr.src_ip) {
+                                    if let Some(mut queued) = st.pending_arp_tx.remove(&hdr.src_ip)
+                                    {
                                         while let Some(ipv4_pkt) = queued.pop_front() {
                                             let out = build_eth_frame(
                                                 src_mac,

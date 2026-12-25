@@ -1,8 +1,10 @@
 mod rules;
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_char, c_void, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -11,6 +13,87 @@ use rules::{split_command, substitute_vars, Rule};
 extern "C" {
     fn mkdir(path: *const u8, mode: u32) -> i32;
     fn mkfifo(path: *const u8, mode: u32) -> i32;
+    fn open(path: *const c_char, flags: i32, ...) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn symlink(target: *const u8, linkpath: *const u8) -> i32;
+}
+
+fn ensure_dir_all(path: &str) {
+    let mut current = String::new();
+    for part in path.split('/').filter(|s| !s.is_empty()) {
+        current.push('/');
+        current.push_str(part);
+        if let Ok(cpath) = CString::new(current.as_str()) {
+            unsafe {
+                mkdir(cpath.as_ptr() as *const u8, 0);
+            }
+        }
+    }
+}
+
+/// Probe a path without following symlinks (HoneyOS O_SYMLINK = 0x1000).
+/// Returns Some(target) if the path already exists, or None if it does not exist.
+fn probe_symlink_target(path: &str) -> Option<String> {
+    const O_RDONLY: i32 = 0;
+    const O_SYMLINK: i32 = 0x1000;
+    let cpath = CString::new(path).ok()?;
+    let fd = unsafe { open(cpath.as_ptr(), O_RDONLY | O_SYMLINK) };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len() - 1) };
+    unsafe { close(fd) };
+    if n > 0 {
+        Some(String::from_utf8_lossy(&buf[..n as usize]).trim().to_string())
+    } else {
+        Some(String::new())
+    }
+}
+
+/// Statelessly allocate and create a symlink in the VFS.
+/// If `template` contains `%n`, picks the first unused index (or reuses an existing
+/// symlink already pointing at `target`).
+fn allocate_symlink(template: &str, target: &str) -> Option<String> {
+    let chosen = if template.contains("%n") {
+        let mut selected = None;
+        for idx in 0..256 {
+            let candidate = template.replace("%n", &idx.to_string());
+            match probe_symlink_target(&candidate) {
+                Some(existing) if existing == target => {
+                    return Some(candidate);
+                }
+                Some(_) => continue,
+                None => {
+                    selected = Some(candidate);
+                    break;
+                }
+            }
+        }
+        selected?
+    } else {
+        if let Some(existing) = probe_symlink_target(template) {
+            if existing == target {
+                return Some(template.to_string());
+            }
+            return None;
+        }
+        template.to_string()
+    };
+
+    if let Some(parent) = Path::new(&chosen).parent().and_then(|p| p.to_str()) {
+        ensure_dir_all(parent);
+    }
+    let ctarget = CString::new(target).ok()?;
+    let clink = CString::new(chosen.as_str()).ok()?;
+    let rc = unsafe { symlink(ctarget.as_ptr() as *const u8, clink.as_ptr() as *const u8) };
+    if rc == 0 {
+        println!("Created symlink {} -> {}", chosen, target);
+        Some(chosen)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -130,8 +213,22 @@ fn handle_event(
     if action == "add" {
         for rule in rules {
             if rule.matches(event) {
+                let mut enriched = event.clone();
+                if let (Some(sym_template), Some(devname)) = (&rule.symlink, event.get("DEVNAME")) {
+                    let expanded = substitute_vars(sym_template, &enriched);
+                    if let Some(created) = allocate_symlink(&expanded, devname) {
+                        let sym_name = created
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&created)
+                            .to_string();
+                        enriched.insert("SYMLINK".to_string(), created);
+                        enriched.insert("SYMLINK_NAME".to_string(), sym_name);
+                    }
+                }
+
                 if let Some(cmd_template) = &rule.run {
-                    let cmd = substitute_vars(cmd_template, event);
+                    let cmd = substitute_vars(cmd_template, &enriched);
                     let cmd = cmd.trim();
                     if cmd.is_empty() {
                         // Explicitly configured to run nothing
@@ -165,12 +262,12 @@ fn handle_event(
                         eprintln!("Failed to open /service/control for {}", svc_name);
                     }
 
-                    let subsystem = event.get("SUBSYSTEM").cloned().unwrap_or_default();
+                    let subsystem = enriched.get("SUBSYSTEM").cloned().unwrap_or_default();
                     let record = DeviceRecord {
                         devpath: devpath.to_string(),
                         pid: 0,
                         subsystem,
-                        env: event.clone(),
+                        env: enriched,
                     };
 
                     {

@@ -221,6 +221,22 @@ void kernelfs_read(KernelFsFile *file, void *data, uint32_t size,
                    uint32_t offset, struct ProcessThread *thread,
                    struct FileDescriptor *descriptor, uint32_t *bytes_read) {
     if (file->type == FILE_TYPE_FIFO) {
+        if (!descriptor->fifo_data.queue) {
+            bool has_writer = false;
+            foreach (file->file_descriptors, FileDescriptor *, fd, {
+                if (fd->write) {
+                    has_writer = true;
+                    break;
+                }
+            });
+            if (!has_writer) {
+                *bytes_read = 0;
+                if (thread) {
+                    listAdd(&threads_to_process, thread);
+                }
+                return;
+            }
+        }
         fifo_read(data, size, &descriptor->fifo_data, thread, bytes_read);
     } else {
         file->read(file, data, size, offset, thread, descriptor, bytes_read);

@@ -406,10 +406,10 @@ impl E1000Device {
     }
 }
 
-fn emit_net_uevent(pci_dev: &PciDevice, iface: &str, devname: &str) {
+fn emit_net_uevent(pci_dev: &PciDevice, bus_id: &str, devname: &str) {
     let devpath = format!(
-        "/devices/pci/{:02x}:{:02x}.{}/net/{}",
-        pci_dev.bus, pci_dev.device, pci_dev.function, iface
+        "/devices/pci/{:02x}:{:02x}.{}/net",
+        pci_dev.bus, pci_dev.device, pci_dev.function
     );
     let mut datagram = Vec::new();
     for entry in [
@@ -417,7 +417,7 @@ fn emit_net_uevent(pci_dev: &PciDevice, iface: &str, devname: &str) {
         format!("DEVPATH={}", devpath),
         "SUBSYSTEM=net".to_string(),
         format!("DEVNAME={}", devname),
-        format!("INTERFACE={}", iface),
+        format!("BUS_ID={}", bus_id),
     ] {
         datagram.extend_from_slice(entry.as_bytes());
         datagram.push(0);
@@ -461,13 +461,14 @@ fn main() {
         }
     };
 
-    let dev_dir = "/dev/net/eth0";
+    let bus_id = format!("pci-{}:{}.{}", pci_dev.bus, pci_dev.device, pci_dev.function);
+    let dev_dir = format!("/dev/net/{}", bus_id);
     let rx_path = format!("{}/rx", dev_dir);
     let tx_path = format!("{}/tx", dev_dir);
     let mac_path = format!("{}/mac", dev_dir);
     let mtu_path = format!("{}/mtu", dev_dir);
 
-    ensure_dir_all(dev_dir);
+    ensure_dir_all(&dev_dir);
     ensure_fifo(&rx_path);
     ensure_fifo(&tx_path);
 
@@ -478,11 +479,11 @@ fn main() {
     let mut rx_fifo = OpenOptions::new()
         .write(true)
         .open(&rx_path)
-        .expect("Failed to open /dev/net/eth0/rx for write");
+        .expect("Failed to open NIC rx FIFO for write");
     let mut tx_fifo = OpenOptions::new()
         .read(true)
         .open(&tx_path)
-        .expect("Failed to open /dev/net/eth0/tx for read");
+        .expect("Failed to open NIC tx FIFO for read");
 
     let mut irq_sub = match IrqSubscription::subscribe(pci_dev.irq) {
         Ok(sub) => sub,
@@ -511,7 +512,7 @@ fn main() {
         }
     });
 
-    emit_net_uevent(&pci_dev, "eth0", dev_dir);
+    emit_net_uevent(&pci_dev, &bus_id, &dev_dir);
     println!("Exposed Ethernet FIFOs at {}/{{rx,tx,mac,mtu}}", dev_dir);
     println!("ready");
 

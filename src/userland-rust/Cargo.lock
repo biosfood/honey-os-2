@@ -7,6 +7,13 @@ name = "devd"
 version = "0.1.0"
 
 [[package]]
+name = "dhcpc"
+version = "0.1.0"
+dependencies = [
+ "honeyos-net",
+]
+
+[[package]]
 name = "e1000"
 version = "0.1.0"
 dependencies = [

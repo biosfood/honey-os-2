@@ -31,7 +31,7 @@ typedef struct FileDescriptor {
     uint32_t offset;
     FiFoData fifo_data;
     char *path;
-    bool read, write, execute;
+    bool read, write, execute, cloexec;
 } FileDescriptor;
 
 enum FileType {
@@ -47,6 +47,8 @@ typedef enum FileOperationStatus {
     FILE_OPERATION_DONE = 0,
     FILE_OPERATION_WILL_SCHEDULE = 1,
 } FileOperationStatus;
+
+#define VFS_LOOKUP_PARENT_ONLY 0x80000000U
 
 // A file describes all the metadata for a file in a file system
 // File structs pointing to the same file should be considered equal
@@ -110,6 +112,8 @@ extern void fill_dirent(FillDirData *buf, char *name, int file_type);
 
 void fifo_write(File *file, void *write_data, uint32_t len,
                 uint32_t *bytes_written, struct ProcessThread *thread);
+extern void fifo_write_descriptor(FiFoData *fifo_data, void *write_data,
+                                  uint32_t len);
 extern void fifo_read(void *write_data, uint32_t len, FiFoData *fifo,
                       struct ProcessThread *thread, uint32_t *bytes_read);
 

@@ -5,6 +5,7 @@
 #include <memory.h>
 #include <stddef.h>
 #include <sys/stat.h>
+#include <userfs.h>
 #include <util.h>
 #include <vfs.h>
 
@@ -147,7 +148,13 @@ void mem_write(struct KernelFsFile *file, void *data, uint32_t size,
 }
 
 FileOperationStatus kernelfs_get(KernelFsFileSystem *file_system, char *path,
-                  ProcessThread *thread, File **result, void **scratchpad) {
+                  ProcessThread *thread, File **result, void **scratchpad,
+                  uint32_t options) {
+    (void)scratchpad;
+    if (options & VFS_LOOKUP_PARENT_ONLY) {
+        *result = NULL;
+        return FILE_OPERATION_DONE;
+    }
     if (stringEquals(path, "/")) {
         *result = (void *)&file_system->rootDir;
     } else if (stringEquals(path, "/mem")) {
@@ -180,6 +187,13 @@ FileOperationStatus kernelfs_get(KernelFsFileSystem *file_system, char *path,
         pipe_file->data = (void *)1;
         pipe_file->file_descriptors = NULL;
         *result = pipe_file;
+    } else if (stringStartsWith(path, "/mount/")) {
+        if (thread && thread->process && thread->process->container) {
+            *result = userfs_create_mount(thread->process->container->vfs,
+                                          path + 6);
+        } else {
+            *result = NULL;
+        }
     } else {
         *result = NULL;
     }

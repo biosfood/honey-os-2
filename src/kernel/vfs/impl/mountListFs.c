@@ -23,6 +23,43 @@ void mount(FileSystem *mount_list_file_system, FileSystem *file_system,
     listAdd((void *)&mount_list_file_system->data, mount);
 }
 
+void unmount(FileSystem *mount_list_file_system, FileSystem *file_system) {
+    if (!mount_list_file_system ||
+        mount_list_file_system->type != &mountlist_file_system_type ||
+        !file_system) {
+        return;
+    }
+    ListElement *to_remove = NULL;
+    foreach (mount_list_file_system->data, Mount *, current_mount, {
+        if (current_mount->file_system == file_system) {
+            listAdd(&to_remove, current_mount);
+        }
+    });
+    while (to_remove != NULL) {
+        Mount *m = listPopFirst(&to_remove);
+        listRemoveValue((ListElement **)&mount_list_file_system->data, m);
+        listRemoveValue(&file_system->mountedInstances, m);
+        free(m);
+    }
+}
+
+bool mountlist_has_mount(FileSystem *mount_list_file_system,
+                         const char *mountPoint) {
+    if (!mount_list_file_system ||
+        mount_list_file_system->type != &mountlist_file_system_type ||
+        !mountPoint) {
+        return false;
+    }
+    bool found = false;
+    foreach (mount_list_file_system->data, Mount *, current_mount, {
+        if (stringEquals(current_mount->mountPoint, (char *)mountPoint)) {
+            found = true;
+            break;
+        }
+    });
+    return found;
+}
+
 void clean_path(char *path) {
     // cleans the path in place by shortening it as much as possible
     if (!path || !*path) {
@@ -91,11 +128,18 @@ struct MountlistGetState {
 
 char *mountlist_lookup(FileSystem *file_system, char *path, Mount **mount) {
     uint32_t current_match_length = 0;
+    uint32_t best_consumed = 0;
     foreach (file_system->data, Mount *, current_mount, {
+        uint32_t mp_len = strlen(current_mount->mountPoint);
         uint32_t match_length = 0;
         bool matches = true;
-        while (current_mount->mountPoint[match_length]) {
+        while (match_length < mp_len) {
             if (current_mount->mountPoint[match_length] != path[match_length]) {
+                if (match_length == mp_len - 1 &&
+                    current_mount->mountPoint[match_length] == '/' &&
+                    path[match_length] == '\0') {
+                    break;
+                }
                 matches = false;
                 break;
             }
@@ -104,17 +148,17 @@ char *mountlist_lookup(FileSystem *file_system, char *path, Mount **mount) {
         if (!matches) {
             continue;
         }
-        if (match_length > current_match_length) {
+        if (mp_len > current_match_length) {
             *mount = current_mount;
-            current_match_length = match_length;
+            current_match_length = mp_len;
+            best_consumed = match_length;
         }
     })
         ;
     if (!mount || !*mount) {
         return NULL;
     }
-    return combineStrings((*mount)->pathOffset,
-                          path + strlen((*mount)->mountPoint));
+    return combineStrings((*mount)->pathOffset, path + best_consumed);
 }
 
 uint32_t get_last_slash_position(char *string) {
@@ -162,9 +206,13 @@ FileOperationStatus mountlist_get_file(FileSystem *file_system, char *path,
             state->stage = MOUNTLIST_GET_POST;
             goto end;
         }
+        uint32_t lookup_options = options;
+        if (state->current_path[strlen(state->current_path) + 1]) {
+            lookup_options |= VFS_LOOKUP_PARENT_ONLY;
+        }
         FileOperationStatus status = mount->file_system->type->getFile(
             mount->file_system, real_path, thread, result,
-            &state->fs_scratchpad, options);
+            &state->fs_scratchpad, lookup_options);
         free(real_path);
         if (status != FILE_OPERATION_DONE) {
             // fs should schedule us at some point

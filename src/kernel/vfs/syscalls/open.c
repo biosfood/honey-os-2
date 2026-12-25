@@ -3,6 +3,7 @@
 //
 #include <process.h>
 #include <stddef.h>
+#include <userfs.h>
 #include <vfs.h>
 #include <fcntl.h>
 
@@ -58,6 +59,9 @@ void handleOpenSyscall(ProcessThread *thread) {
             uint8_t mode = thread->parameters[1] & 0x03;
             file_descriptor->read = mode == O_RDWR || mode == O_RDONLY;
             file_descriptor->write = mode == O_RDWR || mode == O_WRONLY;
+            file_descriptor->cloexec =
+                ((thread->parameters[1] & O_CLOEXEC) != 0) ||
+                (state->file->file_system == &userfs_ctrl_file_system);
         }
         thread->run = true;
         listAdd(&threads_to_process, thread);

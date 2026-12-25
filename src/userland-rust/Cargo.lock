@@ -34,6 +34,10 @@ name = "honeyos-usb"
 version = "0.1.0"
 
 [[package]]
+name = "honeyos-userfs"
+version = "0.1.0"
+
+[[package]]
 name = "logd"
 version = "0.1.0"
 
@@ -63,6 +67,13 @@ version = "0.1.0"
 [[package]]
 name = "serviced"
 version = "0.1.0"
+
+[[package]]
+name = "userfs-test"
+version = "0.1.0"
+dependencies = [
+ "honeyos-userfs",
+]
 
 [[package]]
 name = "xhci"

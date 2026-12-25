@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <vfs.h>
 
+void close_file_descriptor(FileDescriptor *descriptor);
+
 Process *newProcess(Container *container, char *exe) {
     Process *process = malloc(sizeof(Process));
     process->id = id_counter++;
@@ -283,6 +285,19 @@ void handleExecSyscall(ProcessThread *thread) {
         &bytes_read);
     processLoadELF(process, file_data, argc, kernel_argv, envc, kernel_envp);
     free(file_data);
+
+    // Close any O_CLOEXEC descriptors (including /kernel/mount/* control fds)
+    ListElement *cloexec_list = NULL;
+    foreach (process->openFileHandles, FileDescriptor *, fd, {
+        if (fd->cloexec) {
+            listAdd(&cloexec_list, fd);
+        }
+    });
+    while (cloexec_list != NULL) {
+        FileDescriptor *fd = listPopFirst(&cloexec_list);
+        listRemoveValue(&process->openFileHandles, fd);
+        close_file_descriptor(fd);
+    }
 
     for (int i = 0; i < argc; i++) {
         free(kernel_argv[i]);

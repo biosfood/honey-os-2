@@ -155,10 +155,10 @@ int main() {
     close(events_fd);
 
     // // 7. Zombie reaper & watchdog loop
-    // int status;
-    // while (1) {
-    //     waitpid(-1, &status, WUNTRACED);
-    // }
+    int status;
+    while (1) {
+        waitpid(-1, &status, WUNTRACED);
+    }
 
     return 0;
 }

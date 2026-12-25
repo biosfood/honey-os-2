@@ -50,6 +50,13 @@ void handleReadSyscall(ProcessThread *thread) {
         state->stage = READ_POST;
         break;
     case READ_POST:
+        if ((int32_t)state->bytes_read < 0) {
+            free(state->data_buffer);
+            listAdd(&threads_to_process, thread);
+            thread->run = true;
+            thread->returnValue = state->bytes_read;
+            break;
+        }
         bytes_to_transfer = MIN(state->bytes_read, thread->parameters[2]);
         copy_from_kernel_to_process(state->data_buffer, thread->process,
                                     PTR(thread->parameters[1]),

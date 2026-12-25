@@ -5,6 +5,7 @@ members = [
     "libraries/honeyos-dma",
     "libraries/honeyos-usb",
     "libraries/honeyos-hid",
+    "libraries/honeyos-userfs",
     "binaries/pic",
     "binaries/pci",
     "binaries/pit",
@@ -15,6 +16,7 @@ members = [
     "binaries/hid",
     "binaries/serviced",
     "binaries/logd",
+    "binaries/userfs-test",
 ]
 resolver = "2"
 

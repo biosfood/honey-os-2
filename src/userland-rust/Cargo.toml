@@ -17,6 +17,8 @@ members = [
     "binaries/serviced",
     "binaries/logd",
     "binaries/userfs-test",
+    "binaries/e1000",
+    "binaries/netd",
 ]
 resolver = "2"
 

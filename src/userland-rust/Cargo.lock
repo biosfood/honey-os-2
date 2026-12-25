@@ -7,6 +7,16 @@ name = "devd"
 version = "0.1.0"
 
 [[package]]
+name = "e1000"
+version = "0.1.0"
+dependencies = [
+ "honeyos-dma",
+ "honeyos-pci",
+ "honeyos-pic",
+ "honeyos-userfs",
+]
+
+[[package]]
 name = "hid"
 version = "0.1.0"
 dependencies = [
@@ -40,6 +50,13 @@ version = "0.1.0"
 [[package]]
 name = "logd"
 version = "0.1.0"
+
+[[package]]
+name = "netd"
+version = "0.1.0"
+dependencies = [
+ "honeyos-userfs",
+]
 
 [[package]]
 name = "pci"

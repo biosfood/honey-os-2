@@ -8,23 +8,55 @@ LD = i686-elf-ld
 LD_FLAGS = -z max-page-size=0x1000 -T link.ld
 AS = nasm
 ASFlAGS = -felf32 -w-zeroing
+TAP_IFACE ?= honey0
+NET ?= tap
+
+ifeq ($(NET),tap)
+NET_FLAGS = -netdev tap,id=net0,ifname=$(TAP_IFACE),script=no,downscript=no -device e1000,netdev=net0
+NET_MODE = tap ($(TAP_IFACE): host 10.0.2.2 <-> guest 10.0.2.15)
+NET_DEPS = net-setup
+else
+NET_FLAGS = -netdev user,id=net0 -device e1000,netdev=net0
+NET_MODE = user
+NET_DEPS =
+endif
+
 EMU = qemu-system-i386
-EMUFLAGS = -m 1G -drive if=none,id=stick,format=raw,file=$(IMAGE_FILE) -no-reboot -no-shutdown -monitor unix:qemu-monitor-socket,server,nowait -serial stdio -device qemu-xhci -device usb-mouse -device usb-storage,drive=stick -device usb-kbd -gdb tcp::9000
+EMUFLAGS = -m 1G -drive if=none,id=stick,format=raw,file=$(IMAGE_FILE) -no-reboot -no-shutdown -monitor unix:qemu-monitor-socket,server,nowait -serial stdio -device qemu-xhci -device usb-mouse -device usb-storage,drive=stick -device usb-kbd $(NET_FLAGS) -gdb tcp::9000
 
 BUILD_FOLDER = build
 
 SOURCE_FILES := $(shell find src/kernel -name *.c -or -name *.asm -or -name *.s)
 OBJS := $(SOURCE_FILES:%=$(BUILD_FOLDER)/%.o)
 
-run: build $(IMAGE_FILE)
-	@echo "starting qemu"
+run: build $(IMAGE_FILE) $(NET_DEPS)
+	@echo "starting qemu [net: $(NET_MODE)]"
 	@$(EMU) $(EMUFLAGS)
+
+net-setup:
+	@if [ ! -e /sys/class/net/$(TAP_IFACE) ]; then \
+		echo "Creating TAP interface $(TAP_IFACE) (host=10.0.2.2, guest=10.0.2.15)..."; \
+		sudo ip tuntap add dev $(TAP_IFACE) mode tap user $$(whoami) && \
+		sudo ip addr add 10.0.2.2/24 dev $(TAP_IFACE) && \
+		sudo ip link set $(TAP_IFACE) up; \
+	elif ! ip addr show dev $(TAP_IFACE) | grep -q "10.0.2.2/24"; then \
+		echo "Configuring $(TAP_IFACE) (10.0.2.2/24)..."; \
+		sudo ip addr replace 10.0.2.2/24 dev $(TAP_IFACE) && \
+		sudo ip link set $(TAP_IFACE) up; \
+	fi
+
+net-teardown:
+	@if [ -e /sys/class/net/$(TAP_IFACE) ]; then \
+		sudo ip link delete $(TAP_IFACE); \
+	fi
 
 all: run
 
 build:
 	@mkdir build
 	@mkdir build/musl
+
+.PHONY: initrd userPrograms run all clean net-setup net-teardown
 
 initrd:
 	@mkdir -p initrd/bin initrd/etc
